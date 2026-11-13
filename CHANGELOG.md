@@ -2,6 +2,8 @@
 
 ## Unreleased — renewal
 
+- Bound Antigravity review inputs, require complete-input acknowledgement for every diff fragment, and reject truncated reports. Update the current privacy inventory, refuse unsafe coverage downgrades before schema changes, and account for JSONB formatting in coverage limits/reservations.
+
 - Fix local push test failures: retain complete 1,000-favorite/400-candidate audits within a measured 512 KiB application/database bound and refresh the frozen output contract after verifying unchanged recommendations and scores.
 
 - Add public privacy, music-source and support pages, source/license links, and required operator/rights configuration for public operation. Public recording covers remain unavailable without a recorded use review.

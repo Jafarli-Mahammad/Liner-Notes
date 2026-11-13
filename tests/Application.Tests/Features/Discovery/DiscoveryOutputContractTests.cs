@@ -107,7 +107,8 @@ public sealed class DiscoveryOutputContractTests(ITestOutputHelper output)
         // Historical numerical replay is checked independently.
         // Reviewed against d49c192: picks, ordering, scores and selection inputs are identical.
         // Only the 80 -> 200 request budget/hash, coverage rejection count and byte reservation changed.
-        Assert.Equal("9cabd1e059775656865b59ad75d17577ee6df2265ca577fe4ad0b06fba3633e7", hash);
+        // Reservation also includes the spaces PostgreSQL inserts when rendering jsonb.
+        Assert.Equal("e36e38bfe3839629392b59ccb5f0ab8964fe0b637dff9f0549484507fdc3a46a", hash);
     }
 
     private static void SetId(LinerNotes.Domain.Common.BaseEntity entity, string key) =>

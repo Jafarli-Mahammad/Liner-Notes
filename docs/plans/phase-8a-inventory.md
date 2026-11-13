@@ -1,4 +1,4 @@
-# Phase 8a reviewed storage inventory
+# Historical Phase 8a storage inventory
 
 Provider update (2026-10-16): existing `WeeklyRecommendations.ScoreBreakdown`
 JSON now also carries supporting name-resolution/metadata responses, tag entity
@@ -12,8 +12,8 @@ Review boundary: approved design in phase-8a-review.md (historical record in Git
 Export 2.2 and the reviewed value/deletion boundaries are locally verified;
 see [the per-approval evidence and remaining limits](phase-8a-evidence.md).
 
-This inventory lists every scalar column in the current EF relational model and
-the migration history table. A column's presence here does not by itself prove
+This historical snapshot lists the Phase 8a scalar columns, with later email additions below.
+The [current storage inventory](../operations/current-data-inventory.md) covers the complete current schema and is checked against the executable reviewed inventory. A column's presence here does not by itself prove
 that its persisted value is exported or that deletion ran; the evidence document
 records those results separately. `[]` denotes each account-owned collection item.
 ScoreBreakdown is one persisted JSONB column; export preserves its complete structured

@@ -29,18 +29,28 @@ Manual review of a commit range is also available:
 python3 scripts/checks/agy_review.py <before-full-sha> <after-full-sha> /tmp/agy-review.md
 ```
 
-Input includes the diff and committed changed text files, excluding dirty local
-files. Binary files are identified as unreviewed. Inputs over 1 MB fail without
-silently truncating; split the push or review manually. Unchanged callers are
-outside the supplied context. This complements tests, profiling and scanners.
+Input contains the complete committed before/after diff with eight context lines,
+including file/hunk identities and binary-file notices. Dirty files and unchanged
+callers are outside the supplied context. Large diffs are reviewed in numbered
+parts, each under 60 KB including JSON escaping and instructions. A continued file
+is identified at the start of its next part. No diff text is dropped; fragment
+reassembly is regression-tested.
 
-The agent runs in plan mode from a temporary directory with a dedicated custom
+Every part has a SHA-256 completion marker at its end. The reviewer must echo that
+marker after its findings. Missing acknowledgements, reported input truncation,
+tool activity, unavailable login/model or unsuccessful CLI responses reject the
+review. Every part must finish before the hook accepts the report. Findings remain
+advisory and need human assessment; a successful process is not a finding disposition
+or merge approval. Reviews inspect the net pushed tree changes, not each intermediate
+commit's historical tree. Secret scanning must cover commit history separately.
+
+The agent runs from a temporary directory with a dedicated custom
 agent requesting no tools and no inherited MCP/customizations. Login settings
 are preserved. The CLI still advertises default tools despite its empty tool
 list, so this is not operating-system isolation. The prompt requires static
 review without tool use; any observed tool activity rejects the report after
 the fact. A login/model smoke test completed without tools. Source is sent to
-Google for review, and each review has a 10 minute CLI limit.
+Google for review, and each numbered part has a 10 minute CLI limit.
 
 References: [headless mode](https://antigravity.google/docs/cli/headless/),
 [login](https://antigravity.google/docs/cli/install), and

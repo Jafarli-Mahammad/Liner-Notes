@@ -67,6 +67,18 @@ public sealed class Phase8PrivacyInventoryTests
             .Select(column => $"{table.Schema ?? "public"}.{table.Name}.{column.Name}")));
     }
 
+    [Fact]
+    public void CurrentInventoryDocumentListsEveryReviewedScalar()
+    {
+        var directory = new DirectoryInfo(AppContext.BaseDirectory);
+        while (directory is not null && !File.Exists(Path.Combine(directory.FullName, "docs/operations/current-data-inventory.md")))
+            directory = directory.Parent;
+        Assert.NotNull(directory);
+        string document = File.ReadAllText(Path.Combine(directory.FullName, "docs/operations/current-data-inventory.md"));
+        foreach (string identity in Identities(history: true))
+            Assert.Contains("`" + identity + "`", document);
+    }
+
     [Theory]
     [InlineData("public.Users.UnreviewedPersonalField")]
     [InlineData("public.NewOwnedTable.Id")]

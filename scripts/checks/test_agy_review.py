@@ -38,21 +38,22 @@ class PushReviewTests(unittest.TestCase):
         return self.git("rev-parse", "HEAD")
 
     def data(self, before, after):
-        prompt = agy_review.packet(before, after)
-        return json.loads(prompt[len(agy_review.INSTRUCTIONS) + 1:])
+        prompt, _ = agy_review.review_packets(before, after)[0]
+        data, _ = json.JSONDecoder().raw_decode(prompt[prompt.index('{"before"'):])
+        return data
 
     def test_exact_push_range_ignores_dirty_files(self):
         Path("changed file.txt").write_text("uncommitted secret")
         data = self.data(self.before, self.after)
-        files = {item["path"]: item for item in data["files"]}
-        self.assertEqual(files["changed file.txt"]["content"], "new\n")
-        self.assertEqual(files["old.txt"]["status"], "deleted")
-        self.assertIn("binary", files["binary.dat"]["status"])
+        self.assertIn("+new", data["diff"])
+        self.assertIn("-old", data["diff"])
+        self.assertIn("Binary files", data["diff"])
         self.assertNotIn("uncommitted secret", json.dumps(data))
 
     def test_new_branch_compares_whole_tree(self):
         data = self.data("0" * 40, self.before)
-        self.assertEqual(data["files"], [{"path": "old.txt", "content": "old\n"}])
+        self.assertIn("old.txt", data["diff"])
+        self.assertIn("+old", data["diff"])
 
     def test_non_ancestor_force_push(self):
         self.git("checkout", "--orphan", "replacement")
@@ -63,14 +64,29 @@ class PushReviewTests(unittest.TestCase):
         self.assertIn("replacement.txt", data["diff"])
         self.assertIn("changed file.txt", data["diff"])
 
-    def test_input_limit_fails_without_partial_review(self):
-        with patch.object(agy_review, "MAX_PACKET_BYTES", 10):
-            with self.assertRaisesRegex(ValueError, "No partial review"):
-                agy_review.packet(self.before, self.after)
-
     def test_revision_injection_rejected(self):
         with self.assertRaisesRegex(ValueError, "full Git SHA"):
-            agy_review.packet("--output=unexpected", self.after)
+            agy_review.review_packets("--output=unexpected", self.after)
+
+    def test_bounded_parts_preserve_complete_diff_and_require_completion_marker(self):
+        Path("large.txt").write_text(("é" * 3000 + "\n") * 30)
+        after = self.commit()
+        parts = agy_review.review_packets(self.after, after)
+        self.assertGreater(len(parts), 1)
+        fragments = []
+        for prompt, marker in parts:
+            self.assertLess(len(prompt.encode()), 60_000)
+            data, _ = json.JSONDecoder().raw_decode(prompt[prompt.index('{"before"'):])
+            fragments.append(data["diff"])
+            with self.assertRaisesRegex(ValueError, "incomplete"):
+                agy_review.response(json.dumps({"event": "result", "result": {
+                    "status": "SUCCESS", "response": "Input truncated"}}), marker)
+            with self.assertRaisesRegex(ValueError, "truncated"):
+                agy_review.response(json.dumps({"event": "result", "result": {
+                    "status": "SUCCESS", "response": "Input was truncated.\n" + marker}}), marker)
+        expected = agy_review.git("diff", "--no-ext-diff", "--no-textconv", "--no-renames",
+                                  "--unified=8", self.after, after).decode()
+        self.assertEqual(expected, "".join(fragments))
 
     def test_terminal_status_and_nonempty_response_required(self):
         self.assertEqual(agy_review.response(json.dumps({"event": "result", "result": {
@@ -107,7 +123,7 @@ class PushReviewTests(unittest.TestCase):
             self.assertEqual(request["event"], "user")
             self.assertIn(self.after, request["message"]["content"])
             return subprocess.CompletedProcess(args, 0, json.dumps({"event": "result", "result": {
-                "status": "SUCCESS", "response": "Advisory findings"}}))
+                "status": "SUCCESS", "response": "Advisory findings\n" + request["message"]["content"].rsplit("\n", 1)[-1]}}))
 
         with patch.dict(os.environ, {}, clear=True), \
              patch.object(sys, "argv", ["agy_review.py", self.before, self.after, str(output)]), \
@@ -163,7 +179,7 @@ class PushReviewTests(unittest.TestCase):
                     "assert '--effort' in sys.argv and 'high' in sys.argv\n"
                     f"assert '{self.after}' in request['message']['content']\n"
                     "print(json.dumps({'event': 'result', 'result': "
-                    "{'status': 'SUCCESS', 'response': 'Local hook findings'}}))\n"),
+                    "{'status': 'SUCCESS', 'response': 'Local hook findings\\n' + request['message']['content'].rsplit('\\n', 1)[-1]}}))\n"),
         }
         for name, content in stubs.items():
             executable = binaries / name

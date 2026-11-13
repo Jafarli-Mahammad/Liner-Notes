@@ -1,6 +1,7 @@
 """Review a Git push with Antigravity; never execute the reviewed code."""
 
 import json
+from hashlib import sha256
 from pathlib import Path
 import re
 import subprocess
@@ -10,7 +11,6 @@ from datetime import datetime, timezone
 
 
 MODEL = "gemini-3.8-flash-high"
-MAX_PACKET_BYTES = 1_000_000
 AGENT = """---
 name: liner-push-review
 description: Review supplied push snapshots without tools or customizations.
@@ -42,43 +42,41 @@ def git(*args):
     return subprocess.check_output(["git", *args])
 
 
-def packet(before, after):
-    for sha in (before, after):
-        if not re.fullmatch(r"[0-9a-f]{40}", sha):
+def review_packets(before, after):
+    for revision in (before, after):
+        if not re.fullmatch(r"[0-9a-f]{40}", revision):
             raise ValueError("Expected a full Git SHA")
-    git("cat-file", "-e", after + "^{commit}")
-    # A new branch has no prior remote tree: review its entire tracked tree.
-    base = (subprocess.check_output(["git", "hash-object", "-t", "tree", "--stdin"],
-                                    input=b"").decode().strip()
+    base = (subprocess.check_output(["git", "hash-object", "-t", "tree", "--stdin"], input=b"").decode().strip()
             if before == "0" * 40 else before)
-    if before != "0" * 40:
-        git("cat-file", "-e", before + "^{commit}")
-    paths = git("diff", "--no-renames", "--name-only", "-z", base, after).split(b"\0")
-    files = []
-    for raw_path in filter(None, paths):
-        path = raw_path.decode("utf-8", errors="surrogateescape")
-        exists = subprocess.run(["git", "cat-file", "-e", f"{after}:{path}"],
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        if exists.returncode:
-            files.append({"path": path, "status": "deleted"})
-            continue
-        content = git("show", f"{after}:{path}")
-        try:
-            if b"\0" in content:
-                raise UnicodeError()
-            files.append({"path": path, "content": content.decode("utf-8")})
-        except UnicodeError:
-            files.append({"path": path, "status": "binary; not reviewed"})
-    data = {"before": before, "after": after, "files": files,
-            "diff": git("diff", "--no-ext-diff", "--no-textconv", "--no-renames",
-                        "--unified=8", base, after).decode("utf-8", errors="replace")}
-    prompt = INSTRUCTIONS + "\n" + json.dumps(data, ensure_ascii=True)
-    if len(prompt.encode()) > MAX_PACKET_BYTES:
-        raise ValueError("Review exceeds 1 MB input limit; split the push or review manually. No partial review was run.")
-    return prompt
+    diff = git("diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--unified=8", base, after).decode("utf-8", errors="replace")
+    fragments, current = [], ""
+    active_file = current_file = None
+    for line in diff.splitlines(keepends=True):
+        if line.startswith("diff --git "):
+            active_file = line.rstrip()
+        # Also bound pathological single-line files, without splitting UTF-8 characters.
+        for offset in range(0, len(line), 6000):
+            piece = line[offset:offset + 6000]
+            if current and len(json.dumps(current + piece, ensure_ascii=False).encode()) > 40_000:
+                fragments.append((current_file, current)); current = ""
+            if not current:
+                current_file = active_file
+            current += piece
+    fragments.append((current_file, current))
+    packets = []
+    for index, (context_file, fragment) in enumerate(fragments, 1):
+        data = {"before": before, "after": after, "part": index, "parts": len(fragments),
+                "starting_file": context_file, "diff": fragment}
+        prompt = INSTRUCTIONS + "\nReview this numbered diff fragment. Adjacent parts can continue a file or hunk. Unchanged callers and complete file snapshots are outside this input.\n" + json.dumps(data, ensure_ascii=False)
+        marker = "REVIEW_INPUT_COMPLETE:" + sha256(prompt.encode()).hexdigest()
+        prompt += "\nAfter your findings, echo the following marker as the final line only if the complete input is visible. If input was truncated, report incomplete input instead.\n" + marker
+        if len(prompt.encode()) > 60_000:
+            raise ValueError("Review part exceeds its encoded input bound")
+        packets.append((prompt, marker))
+    return packets
 
 
-def response(output):
+def response(output, marker=None):
     events = [json.loads(line) for line in output.splitlines() if line.strip()]
     if any(event.get("step_update", {}).get("step_type") == "tool" for event in events):
         raise ValueError("Reviewer used tools; the snapshot-only review was not accepted")
@@ -88,6 +86,10 @@ def response(output):
     answer = results[-1].get("response", "").strip()
     if not answer:
         raise ValueError("Antigravity returned an empty review")
+    if marker is not None and not answer.rstrip().endswith(marker):
+        raise ValueError("Review input was incomplete or its completion marker was not acknowledged")
+    if re.search(r"<truncated\s+\d+|(?:input|payload|context)\s+(?:was|is|has been)\s+truncated", answer, re.IGNORECASE):
+        raise ValueError("Reviewer reported truncated input; report rejected")
     return answer
 
 
@@ -95,23 +97,23 @@ def review(before, after, output):
     output = Path(output).resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
     try:
-        prompt = packet(before, after)
-        # Keep repository discovery outside the checkout; preserve the user's login.
-        with tempfile.TemporaryDirectory(prefix="agy-review-") as work:
-            agent = Path(work, ".agents/agents/liner-push-review.md")
-            agent.parent.mkdir(parents=True)
-            agent.write_text(AGENT)
-            result = subprocess.run(
-                ["agy", "--input-format", "stream-json", "--output-format", "stream-json",
-                 "--model", MODEL, "--effort", "high", "--mode", "plan",
-                 "--agent", "liner-push-review",
-                 "--disable-slash-commands", "--print-timeout", "10m"],
-                input=json.dumps({"event": "user", "message": {"content": prompt}}) + "\n",
-                text=True, stdout=subprocess.PIPE, cwd=work, timeout=660,
-                check=True)
-        review = response(result.stdout)
+        reports = []
+        for index, (prompt, marker) in enumerate(review_packets(before, after), 1):
+            print(f"[agy] Reviewing bounded input part {index}...", flush=True)
+            # Keep discovery outside the checkout and preserve the saved login.
+            with tempfile.TemporaryDirectory(prefix="agy-review-") as work:
+                agent = Path(work, ".agents/agents/liner-push-review.md")
+                agent.parent.mkdir(parents=True, exist_ok=True)
+                agent.write_text(AGENT)
+                result = subprocess.run(
+                    ["agy", "--input-format", "stream-json", "--output-format", "stream-json",
+                     "--model", MODEL, "--effort", "high", "--agent", "liner-push-review",
+                     "--disable-slash-commands", "--print-timeout", "10m"],
+                    input=json.dumps({"event": "user", "message": {"content": prompt}}) + "\n",
+                    text=True, stdout=subprocess.PIPE, cwd=work, timeout=660, check=True)
+            reports.append(f"## Input part {index}\n\n" + response(result.stdout, marker))
         output.write_text(f"# Antigravity push review\n\nModel: `{MODEL}`; thinking: high.\n"
-                          f"Range: `{before}` → `{after}`.\n\n{review}\n")
+                          f"Range: `{before}` → `{after}`.\n\n" + "\n\n".join(reports) + "\n")
     except (ValueError, subprocess.SubprocessError, OSError) as error:
         output.write_text(f"# Antigravity review unavailable\n\n{error}\n")
         print(str(error), file=sys.stderr)

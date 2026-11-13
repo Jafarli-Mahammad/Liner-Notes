@@ -20,7 +20,7 @@ public sealed class DiscoveryBatch : BaseEntity
     public void RecordEvidence(string? catalogVersion, string evidenceVersion, string coverageJson)
     {
         if (catalogVersion?.Length > 128 || string.IsNullOrWhiteSpace(evidenceVersion) || evidenceVersion.Length > 128 ||
-            string.IsNullOrWhiteSpace(coverageJson) || System.Text.Encoding.UTF8.GetByteCount(coverageJson) > MaximumCoverageBytes)
+            string.IsNullOrWhiteSpace(coverageJson) || DiscoveryCoverageJson.StorageByteUpperBound(coverageJson) > MaximumCoverageBytes)
             throw new ArgumentException("batch_evidence_invalid");
         CatalogVersion = catalogVersion; EvidenceVersion = evidenceVersion; CoverageJson = coverageJson;
     }

@@ -23,6 +23,13 @@ namespace LinerNotes.DataAccess.Persistence.Migrations
         /// <inheritdoc />
         protected override void Down(MigrationBuilder migrationBuilder)
         {
+            migrationBuilder.Sql("""
+DO $$ BEGIN
+ IF EXISTS (SELECT 1 FROM public."DiscoveryBatches" WHERE octet_length("CoverageJson"::text) > 262144) THEN
+  RAISE EXCEPTION 'discovery_coverage_downgrade_requires_reviewed_recovery';
+ END IF;
+END $$;
+""");
             migrationBuilder.DropCheckConstraint(
                 name: "CK_DiscoveryBatches_Coverage",
                 table: "DiscoveryBatches");

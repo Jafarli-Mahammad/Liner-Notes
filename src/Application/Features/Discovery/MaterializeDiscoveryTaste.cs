@@ -65,9 +65,30 @@ public sealed class MaterializeDiscoveryTaste(IRecommendationProviderResolver re
         var acquisition = LinerNotes.Domain.Discovery.DiscoverySelectionPolicy.Window(entities.Select(Key).Distinct(StringComparer.Ordinal).ToArray(),
             configuration.MaximumArtistSeeds, round).ToHashSet(StringComparer.Ordinal);
         var seedReads = new Dictionary<string, SeedTagSnapshot>(StringComparer.Ordinal);
+        var selections = entities.Select(signal => (Signal: signal, Selection: ReadSelection(signal))).ToArray();
+        if (allowAcquisition && preparation is not null)
+        {
+            using var acquisitionMeasurement = LinerNotes.Application.Common.Diagnostics.DiscoveryDiagnostics.Measure("preparation.seed_acquisition");
+            // The preparation adapter owns an independent scope for each acquisition.
+            // Only fetch concurrently; consume evidence in the original entity order below.
+            using var parallelism = new SemaphoreSlim(4);
+            using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            var requests = selections.Where(entry => acquisition.Contains(Key(entry.Signal)))
+                .Select(entry => DirectRequest(entry.Signal, entry.Selection)).OfType<DiscoverySeedRequest>()
+                .DistinctBy(SeedKey).ToArray();
+            var pending = requests.Select(async request =>
+            {
+                await parallelism.WaitAsync(cancellation.Token);
+                try { return (Key: SeedKey(request), Snapshot: await ReadPrepared(request, true, cancellation.Token)); }
+                catch { cancellation.Cancel(); throw; }
+                finally { parallelism.Release(); }
+            });
+            foreach (var result in await Task.WhenAll(pending))
+                if (result.Snapshot is not null) seedReads[result.Key] = result.Snapshot;
+        }
         var coverage = new Dictionary<Guid, FavoriteEvidenceState>();
         var missingAlbums = new List<(TasteSignal Signal, string Identity, CatalogArtistCreditDto[] Credits, bool DirectAvailable)>();
-        foreach (var signal in entities)
+        foreach (var (signal, selected) in selections)
         {
             ct.ThrowIfCancellationRequested();
             bool scheduled = acquisition.Contains(Key(signal));
@@ -92,12 +113,7 @@ public sealed class MaterializeDiscoveryTaste(IRecommendationProviderResolver re
                     : "legacy-artist:" + signal.NormalizedTargetValue, "artist");
                 continue;
             }
-            var selected = JsonSerializer.Deserialize<CatalogSelectionSnapshot>(signal.SelectionJson)
-                ?? throw new GenerationStoppedException("invalid_selection_evidence");
-            var item = selected.Item;
-            if (selected.Version != "catalog-selection-v1" || item.CanonicalId != signal.CanonicalEntityId || item.Id != signal.CatalogRecordId ||
-                item.Kind != (signal.TargetType switch { TasteTargetType.Album => CatalogKind.Album, TasteTargetType.Track => CatalogKind.Track, _ => CatalogKind.Artist }))
-                throw new GenerationStoppedException("selection_identity_mismatch");
+            var item = selected!.Item;
             var credits = item.Kind == CatalogKind.Artist ? new[] { new CatalogArtistCreditDto(item.CanonicalId, item.Name, 0) } : item.Artists?.ToArray() ?? [];
             foreach (var credit in credits)
             {
@@ -167,19 +183,53 @@ public sealed class MaterializeDiscoveryTaste(IRecommendationProviderResolver re
             coverage[signal.Id] = new(signal.Id, identity, snapshot.Vector.IsEmpty ? "unavailable" : "supported", snapshot.MissingReason ?? (snapshot.Vector.IsEmpty ? "descriptive_tags_missing" : null));
         }
 
+        CatalogSelectionSnapshot? ReadSelection(TasteSignal signal)
+        {
+            if (signal.SelectionJson is null || signal.CanonicalEntityId is null) return null;
+            var selected = JsonSerializer.Deserialize<CatalogSelectionSnapshot>(signal.SelectionJson)
+                ?? throw new GenerationStoppedException("invalid_selection_evidence");
+            var item = selected.Item;
+            if (selected.Version != "catalog-selection-v1" || item.CanonicalId != signal.CanonicalEntityId || item.Id != signal.CatalogRecordId ||
+                item.Kind != (signal.TargetType switch { TasteTargetType.Album => CatalogKind.Album, TasteTargetType.Track => CatalogKind.Track, _ => CatalogKind.Artist }))
+                throw new GenerationStoppedException("selection_identity_mismatch");
+            return selected;
+        }
+
+        DiscoverySeedRequest? DirectRequest(TasteSignal signal, CatalogSelectionSnapshot? selected)
+        {
+            if (selected is null)
+            {
+                if (signal.TargetType == TasteTargetType.Track) return null;
+                Guid? recording = signal.Source == TasteSignalSource.RecommendationLike && feedbackRecordings?.TryGetValue(signal.Id, out var id) == true ? id : null;
+                return new(null, signal.TargetValue, false, ArtistRecordingId: recording);
+            }
+            var item = selected.Item;
+            string scope = item.Kind == CatalogKind.Artist ? "artist" : item.Kind == CatalogKind.Album ? "release-group" : "recording";
+            if ((item.ExpiresAtUtc is null || item.ExpiresAtUtc > clock.GetUtcNow()) &&
+                (item.TagEvidence ?? []).Any(t => t.Scope == scope || t.Scope == "synthetic-" + scope)) return null;
+            return new(item.CanonicalId, item.Name, item.Kind == CatalogKind.Album, item.Kind == CatalogKind.Track);
+        }
+
+        static string SeedKey(DiscoverySeedRequest request) => request.EntityId is { } entityKey ? $"entity:{entityKey:D}:{request.IsAlbum}:{request.IsRecording}" :
+            $"legacy:{request.Name.Trim().ToLowerInvariant()}:{request.ArtistRecordingId}";
+
+        async Task<SeedTagSnapshot?> ReadPrepared(DiscoverySeedRequest request, bool scheduled, CancellationToken token)
+        {
+            try { return await preparation!.GetAsync(request, false, token); }
+            catch (LinerNotes.Application.Common.Interfaces.Discovery.DiscoveryPreparationRequiredException) when (!scheduled || allowAcquisition)
+            {
+                return scheduled ? await preparation!.GetAsync(request, true, token) : null;
+            }
+        }
+
         async Task<SeedTagSnapshot?> Seed(DiscoverySeedRequest request, bool scheduled)
         {
-            string key = request.EntityId is { } entityKey ? $"entity:{entityKey:D}:{request.IsAlbum}:{request.IsRecording}" :
-                $"legacy:{request.Name.Trim().ToLowerInvariant()}:{request.ArtistRecordingId}";
+            string key = SeedKey(request);
             if (seedReads.TryGetValue(key, out var cached)) return cached;
             SeedTagSnapshot? result;
             if (preparation is not null)
             {
-                try { result = await preparation.GetAsync(request, false, ct); }
-                catch (LinerNotes.Application.Common.Interfaces.Discovery.DiscoveryPreparationRequiredException) when (!scheduled || allowAcquisition)
-                {
-                    result = scheduled ? await preparation.GetAsync(request, true, ct) : null;
-                }
+                result = await ReadPrepared(request, scheduled, ct);
                 if (result is not null) seedReads[key] = result;
                 return result;
             }

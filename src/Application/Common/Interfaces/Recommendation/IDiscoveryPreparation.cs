@@ -14,6 +14,7 @@ public interface IPublicEvidenceFreshness { DateTimeOffset? SharedUntilUtc { get
 public sealed record DiscoveryPoolRequest(Guid? ArtistId, string Seed, bool IsTag, bool IsRecording = false, int? Limit = null);
 public sealed record DiscoverySeedRequest(Guid? EntityId, string Name, bool IsAlbum, bool IsRecording = false,
     Guid? ArtistRecordingId = null);
+/// <summary>Public seed preparation; implementations must isolate concurrent acquisitions by request.</summary>
 public interface IDiscoverySeedPreparation
 {
     Task<SeedTagSnapshot> GetAsync(DiscoverySeedRequest request, bool allowAcquisition, CancellationToken ct);

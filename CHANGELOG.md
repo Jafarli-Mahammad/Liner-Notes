@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased — renewal
+- Overlap up to four independent favorite-evidence acquisitions before discovery ranking, preserving ordered evidence, acquisition windows, catalog-tag bypass and album fallback.
 - Coalesce concurrent public-evidence acquisition within each process, avoiding competing lease claims and busy retries for shared discovery seeds and pools while retaining source expiry and cross-process leases.
 
 - Bound Antigravity review inputs, require complete-input acknowledgement for every diff fragment, and reject truncated reports. Update the current privacy inventory, refuse unsafe coverage downgrades before schema changes, and account for JSONB formatting in coverage limits/reservations.

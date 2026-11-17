@@ -158,3 +158,11 @@ packages: this repository already had compression, batching, pooling and bounded
 caches. The missing coordination was one level above the existing pool gate.
 Test contention at the outer durable boundary, and separate eliminated busy retries
 from claims about music quality or end-to-end latency. No reusable skill was edited.
+
+## Follow-up
+
+The developer authorized the next candidate. Bounded direct favorite-evidence
+acquisition is now implemented and locally verified; see
+[the follow-up design and measurements](2026-11-17-favorite-evidence-overlap.md).
+The initial proposal status above describes this report's first implementation.
+Real-provider/browser latency verification remains outstanding.

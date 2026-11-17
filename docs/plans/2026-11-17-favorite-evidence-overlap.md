@@ -109,3 +109,16 @@ Workflow observation: failure/cancellation tests should use explicit barriers to
 hold sibling work rather than infer execution order from equal-duration timers.
 The initial timer-based failure probe exposed this test assumption; replacing it
 with a barrier verifies that queued work stops and active siblings drain.
+
+Push verification follow-up: the pinned SDK 10.0.403 was downloaded to `/tmp` and
+verified against Microsoft's SHA-512 release metadata. A repeated full-suite run
+exposed a semaphore cancellation race: releasing a sibling's slot during
+cancellation callbacks can grant a queued waiter before its cancellation callback
+runs. Recheck cancellation immediately after obtaining a slot, before invoking the
+preparation adapter. The existing sibling-failure regression reproduced five
+adapter calls with a four-slot bound before this correction.
+After the correction, all five repetitions of the six-case concurrency suite
+passed. The full solution suite passed under SDK 10.0.403: 864 passed and 169
+environment-dependent skips, zero failures (including the existing uncommitted
+coverage tests). Pinned-SDK build/test verification is therefore established;
+live-provider/browser timing and developer acceptance remain outstanding.

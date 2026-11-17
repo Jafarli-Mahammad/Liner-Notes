@@ -79,7 +79,11 @@ public sealed class MaterializeDiscoveryTaste(IRecommendationProviderResolver re
             var pending = requests.Select(async request =>
             {
                 await parallelism.WaitAsync(cancellation.Token);
-                try { return (Key: SeedKey(request), Snapshot: await ReadPrepared(request, true, cancellation.Token)); }
+                try
+                {
+                    cancellation.Token.ThrowIfCancellationRequested();
+                    return (Key: SeedKey(request), Snapshot: await ReadPrepared(request, true, cancellation.Token));
+                }
                 catch { cancellation.Cancel(); throw; }
                 finally { parallelism.Release(); }
             });

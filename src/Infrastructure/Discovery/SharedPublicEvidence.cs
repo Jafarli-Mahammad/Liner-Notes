@@ -5,12 +5,15 @@ using LinerNotes.Application.Common.Interfaces.Recommendation;
 using LinerNotes.Application.Common.Models.Recommendation;
 using LinerNotes.Application.Features.Discovery;
 using Microsoft.Extensions.DependencyInjection;
+using LinerNotes.Infrastructure.Caching;
 namespace LinerNotes.Infrastructure.Discovery;
 
 /// <summary>Cross-process public acquisition ownership. No provider call runs inside write admission.</summary>
 public sealed class SharedPublicEvidence(IServiceScopeFactory scopes, GenerationConfiguration generation,
-    DiscoveryRuntimeOptions options, TimeProvider clock)
+    DiscoveryRuntimeOptions options, TimeProvider clock) : IDisposable
 {
+    private readonly BoundedKeyedGate acquisitions = new(32);
+
     public async Task<PublicEvidenceDocument?> FindAsync(string key, PublicEvidenceKind kind, string version, CancellationToken ct)
     {
         using var scope = scopes.CreateScope();
@@ -29,6 +32,13 @@ public sealed class SharedPublicEvidence(IServiceScopeFactory scopes, Generation
         var hit = await FindAsync(key, kind, version, ct);
         if (hit is not null) return hit;
         if (!allowAcquisition) throw new DiscoveryPreparationRequiredException();
+        // Wait outside storage admission; only durable, retainable evidence can reach waiters.
+        IDisposable gate;
+        using (LinerNotes.Application.Common.Diagnostics.DiscoveryDiagnostics.Measure("preparation.public_evidence_gate"))
+            gate = await acquisitions.AcquireAsync(key, ct);
+        using var held = gate;
+        hit = await FindAsync(key, kind, version, ct);
+        if (hit is not null) return hit;
         var lease = await WriteAsync(8192, (store, token) => store.ClaimAsync(key, kind, clock.GetUtcNow(), TimeSpan.FromSeconds(60), token), ct);
         if (lease is null) return await FindAsync(key, kind, version, ct) ?? throw new PublicPreparationBusyException();
         bool published = false;
@@ -58,6 +68,8 @@ public sealed class SharedPublicEvidence(IServiceScopeFactory scopes, Generation
             }
         }
     }
+    public void Dispose() => acquisitions.Dispose();
+
     private void Validate(PublicEvidenceDocument document, string key, PublicEvidenceKind kind, string version)
     {
         if (document.Key != key || document.Kind != kind || document.Version != version || document.Provider != generation.Provider ||

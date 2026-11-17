@@ -133,6 +133,129 @@ public sealed class PersistentDiscoveryPreparationTests
             document.Version, false, _ => throw new InvalidOperationException(), default));
     }
 
+    [Fact]
+    public async Task ConcurrentRetainableEvidenceUsesOneClaimAndReturnsToEveryCaller()
+    {
+        using var fixture = new Fixture();
+        var document = Document(fixture);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int acquisitions = 0;
+        async Task<PublicEvidenceDocument> Acquire(CancellationToken ct)
+        {
+            Interlocked.Increment(ref acquisitions);
+            await release.Task.WaitAsync(ct);
+            return document;
+        }
+        var calls = Enumerable.Range(0, 20).Select(_ => fixture.Evidence.GetAsync(document.Key,
+            document.Kind, document.Version, true, Acquire, default)).ToArray();
+        release.SetResult();
+        var results = await Task.WhenAll(calls);
+        Assert.All(results, result => Assert.Equal(document, result));
+        Assert.Equal(1, acquisitions);
+        Assert.Equal(1, fixture.Store.Claims);
+        Assert.Equal(2, fixture.Coordinator.Writes); // claim and publish only
+    }
+
+    [Fact]
+    public async Task CancelledWaiterDoesNotCancelOwnerAndReadOnlyMissDoesNotWait()
+    {
+        using var fixture = new Fixture();
+        var document = Document(fixture);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var owner = fixture.Evidence.GetAsync(document.Key, document.Kind, document.Version, true,
+            async ct => { await release.Task.WaitAsync(ct); return document; }, default);
+        using var cancelled = new CancellationTokenSource();
+        var waiter = fixture.Evidence.GetAsync(document.Key, document.Kind, document.Version, true,
+            _ => throw new InvalidOperationException(), cancelled.Token);
+        cancelled.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => waiter);
+        await Assert.ThrowsAsync<DiscoveryPreparationRequiredException>(() => fixture.Evidence.GetAsync(
+            document.Key, document.Kind, document.Version, false, _ => throw new InvalidOperationException(), default));
+        release.SetResult();
+        Assert.Equal(document, await owner);
+        Assert.Equal(1, fixture.Store.Claims);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task WaitingCallerAcquiresAfterOwnerFailsOrIsCancelled(bool cancel)
+    {
+        using var fixture = new Fixture();
+        var document = Document(fixture);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var cancellation = new CancellationTokenSource();
+        var owner = fixture.Evidence.GetAsync(document.Key, document.Kind, document.Version, true,
+            async ct => { await release.Task.WaitAsync(ct); throw new InvalidOperationException("probe"); }, cancellation.Token);
+        var waiter = fixture.Evidence.GetAsync(document.Key, document.Kind, document.Version, true,
+            _ => Task.FromResult(document), default);
+        if (cancel) cancellation.Cancel(); else release.SetResult();
+        if (cancel) await Assert.ThrowsAnyAsync<OperationCanceledException>(() => owner);
+        else await Assert.ThrowsAsync<InvalidOperationException>(() => owner);
+        Assert.Equal(document, await waiter);
+        Assert.Empty(fixture.Store.Leases);
+        Assert.Equal(2, fixture.Store.Claims);
+    }
+
+    [Fact]
+    public async Task DistinctKeysProgressIndependentlyAndAdmissionRemainsBounded()
+    {
+        using var fixture = new Fixture();
+        var document = Document(fixture);
+        var releases = Enumerable.Range(0, 32).Select(_ =>
+            new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)).ToArray();
+        var calls = releases.Select((release, i) =>
+        {
+            var item = document with { Key = i.ToString("x64") };
+            return fixture.Evidence.GetAsync(item.Key, item.Kind, item.Version, true,
+                async ct => { await release.Task.WaitAsync(ct); return item; }, default);
+        }).ToArray();
+        Assert.Equal(32, fixture.Store.Claims);
+        await Assert.ThrowsAsync<PublicPreparationBusyException>(() => fixture.Evidence.GetAsync(
+            document.Key, document.Kind, document.Version, true, _ => Task.FromResult(document), default));
+        for (int i = 0; i < calls.Length; i++)
+        {
+            releases[i].SetResult();
+            await calls[i];
+        }
+        Assert.Equal(document, await fixture.Evidence.GetAsync(document.Key, document.Kind,
+            document.Version, true, _ => Task.FromResult(document), default));
+    }
+
+    [Fact]
+    public async Task ExternalLeaseStillReturnsBusyWithoutRunningAcquisition()
+    {
+        using var fixture = new Fixture();
+        var document = Document(fixture);
+        fixture.Store.Leases.Add(document.Key, new(document.Key, Guid.NewGuid(), fixture.Clock.Now.AddMinutes(1)));
+        await Assert.ThrowsAsync<PublicPreparationBusyException>(() => fixture.Evidence.GetAsync(
+            document.Key, document.Kind, document.Version, true, _ => throw new InvalidOperationException(), default));
+        Assert.Single(fixture.Store.Leases);
+    }
+
+    [Fact]
+    public async Task WaitingCallerCannotInheritNonRetainableEvidence()
+    {
+        using var fixture = new Fixture();
+        var document = Document(fixture) with { ExpiresAtUtc = fixture.Clock.Now };
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var owner = fixture.Evidence.GetAsync(document.Key, document.Kind, document.Version, true,
+            async ct => { await release.Task.WaitAsync(ct); return document; }, default);
+        int waiterAcquisitions = 0;
+        var waiter = fixture.Evidence.GetAsync(document.Key, document.Kind, document.Version, true,
+            _ => { waiterAcquisitions++; return Task.FromResult(document); }, default);
+        release.SetResult();
+        await Task.WhenAll(owner, waiter);
+        Assert.Equal(1, waiterAcquisitions);
+        Assert.Equal(2, fixture.Store.Claims);
+        Assert.Empty(fixture.Store.Documents);
+        Assert.Empty(fixture.Store.Leases);
+    }
+
+    private static PublicEvidenceDocument Document(Fixture fixture) => PublicEvidenceCodec.Document(
+        new string('a', 64), PublicEvidenceKind.Lookup, "listenbrainz", EvidenceOrigin.Synthetic,
+        "lookup-test", new { Items = Array.Empty<string>() }, fixture.Clock.Now, fixture.Clock.Now.AddMinutes(1));
+
     private sealed class Clock : TimeProvider
     {
         public DateTimeOffset Now = DateTimeOffset.UtcNow;
@@ -155,10 +278,13 @@ public sealed class PersistentDiscoveryPreparationTests
     {
         public readonly Dictionary<string, PublicEvidenceDocument> Documents = [];
         public readonly Dictionary<string, PublicEvidenceLease> Leases = [];
+        public int Claims;
         public Task<PublicEvidenceDocument?> FindAsync(string key, DateTimeOffset now, CancellationToken ct)
             => Task.FromResult(Documents.TryGetValue(key, out var value) && value.ExpiresAtUtc > now ? value : null);
         public Task<PublicEvidenceLease?> ClaimAsync(string key, PublicEvidenceKind kind, DateTimeOffset now, TimeSpan duration, CancellationToken ct)
         {
+            Claims++;
+            if (Leases.ContainsKey(key)) return Task.FromResult<PublicEvidenceLease?>(null);
             var lease = new PublicEvidenceLease(key, Guid.NewGuid(), now + duration);
             Leases.Add(key, lease);
             return Task.FromResult<PublicEvidenceLease?>(lease);
@@ -201,6 +327,6 @@ public sealed class PersistentDiscoveryPreparationTests
             var provider = new ListenBrainzRecommendationProvider(client);
             return new("listenbrainz", provider, provider, provider);
         }
-        public void Dispose() => services.Dispose();
+        public void Dispose() { Evidence.Dispose(); services.Dispose(); }
     }
 }
